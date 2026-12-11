@@ -1,0 +1,615 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Fog glass</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Jost:wght@300;400;500&display=swap">
+<style>
+/* Layout: one full-screen canvas (the glass), a quiet control bar that fades when idle. */
+:root {
+  --ink: #eef4f2;
+  --inkSoft: rgba(238, 244, 242, 0.64);
+  --pane: rgba(16, 28, 30, 0.46);
+  --line: rgba(238, 244, 242, 0.16);
+  --warm: #f2c891;
+  --ground: #0c1516;
+  --font: "Jost", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; background: var(--ground); color: var(--ink); font-family: var(--font); overflow: hidden; }
+#view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: none; }
+video { display: none; }
+
+.chip {
+  position: fixed; top: max(16px, env(safe-area-inset-top)); left: max(16px, env(safe-area-inset-left));
+  font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--inkSoft);
+  display: flex; align-items: center; gap: 8px; transition: opacity 0.8s ease;
+}
+.chip i { width: 7px; height: 7px; border-radius: 50%; background: var(--inkSoft); opacity: 0.5; }
+.chip.live i { background: var(--warm); opacity: 1; box-shadow: 0 0 10px var(--warm); }
+
+.bar {
+  position: fixed; left: 50%; bottom: max(18px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+  width: min(900px, calc(100% - 32px));
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px;
+  padding: 10px; border-radius: 22px; background: var(--pane); border: 1px solid var(--line);
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  transition: opacity 0.8s ease, transform 0.8s ease;
+}
+.idle .bar { opacity: 0; transform: translate(-50%, 8px); pointer-events: none; }
+.idle .chip { opacity: 0; }
+
+button, .fileLabel {
+  font: 400 14px/1 var(--font); color: var(--ink); background: transparent;
+  border: 1px solid var(--line); border-radius: 999px; padding: 9px 14px; cursor: pointer;
+  transition: background 0.2s, border-color 0.2s; white-space: nowrap;
+}
+button:hover, .fileLabel:hover { background: rgba(238, 244, 242, 0.08); }
+button:focus-visible, .fileLabel:focus-within, input:focus-visible { outline: 2px solid var(--warm); outline-offset: 2px; }
+button[aria-pressed="true"] { background: rgba(242, 200, 145, 0.16); border-color: rgba(242, 200, 145, 0.5); }
+button:disabled { opacity: 0.35; cursor: default; }
+.group { display: flex; gap: 4px; }
+.fileLabel input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.track { font-size: 12px; color: var(--inkSoft); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vol { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--inkSoft); }
+input[type="range"] { width: 90px; accent-color: var(--warm); }
+
+.intro {
+  position: fixed; inset: 0; display: grid; place-items: center; padding: 24px;
+  background: radial-gradient(ellipse at center, rgba(12, 21, 22, 0.25), rgba(12, 21, 22, 0.7));
+  transition: opacity 1.2s ease;
+}
+.intro.gone { opacity: 0; pointer-events: none; }
+.introCard { max-width: 420px; text-align: center; display: grid; gap: 18px; justify-items: center; }
+.intro h1 { font-weight: 300; font-size: clamp(40px, 8vw, 64px); letter-spacing: 0.06em; margin: 0; text-wrap: balance; }
+.intro p { margin: 0; color: var(--inkSoft); line-height: 1.6; font-weight: 300; font-size: 16px; }
+.intro .row { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+.intro .primary { background: rgba(242, 200, 145, 0.18); border-color: rgba(242, 200, 145, 0.6); padding: 12px 20px; font-size: 15px; }
+.intro small { color: var(--inkSoft); font-size: 12px; opacity: 0.8; }
+
+.toast {
+  position: fixed; top: max(16px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+  background: var(--pane); border: 1px solid var(--line); border-radius: 14px; padding: 10px 16px;
+  font-size: 14px; max-width: calc(100% - 32px); backdrop-filter: blur(12px);
+  transition: opacity 0.5s; opacity: 0; pointer-events: none;
+}
+.toast.show { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .bar, .chip, .intro { transition: none; } }
+</style>
+</head>
+<body>
+<canvas id="view" aria-label="Fogged glass. Draw with your raised finger, or with mouse or touch."></canvas>
+<video id="cam" playsinline muted></video>
+
+<div class="chip" id="chip"><i></i><span id="chipText">Mouse and touch</span></div>
+
+<div class="bar" id="bar">
+  <button id="soundBtn" aria-pressed="true">Sound on</button>
+  <div class="group" role="group" aria-label="What plays">
+    <button id="ambientBtn" aria-pressed="true">Spa ambience</button>
+    <button id="mineBtn" aria-pressed="false" disabled>My audio</button>
+  </div>
+  <label class="fileLabel">Add audio<input id="audioInput" type="file" accept="audio/*" multiple></label>
+  <span class="track" id="trackName"></span>
+  <label class="vol" for="volume">Vol<input id="volume" type="range" min="0" max="1" step="0.01" value="0.7"></label>
+  <button id="glassBtn" aria-pressed="false" title="Show your camera behind the glass, like a steamy mirror">Mirror</button>
+  <button id="refogBtn">Fog again</button>
+</div>
+
+<div class="intro" id="intro">
+  <div class="introCard">
+    <h1>Fog glass</h1>
+    <p>Hold one finger up to the camera to draw on the glass. Open your whole hand to wipe a wider path. The steam slowly settles back.</p>
+    <div class="row">
+      <button class="primary" id="startCamBtn">Begin with camera</button>
+      <button id="startMouseBtn">Use mouse or touch</button>
+    </div>
+    <small>Hand tracking runs in this browser. Your camera feed never leaves your computer.</small>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status"></div>
+
+<script type="module">
+// ---------- setup ----------
+const view = document.getElementById("view");
+const viewCtx = view.getContext("2d");
+const video = document.getElementById("cam");
+const chip = document.getElementById("chip");
+const chipText = document.getElementById("chipText");
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const sourceCanvas = document.createElement("canvas"); // sharp scene behind glass
+const sourceCtx = sourceCanvas.getContext("2d");
+const smallCanvas = document.createElement("canvas");  // blurred copy for the fog
+const smallCtx = smallCanvas.getContext("2d");
+const fogCanvas = document.createElement("canvas");    // fog layer, masked
+const fogCtx = fogCanvas.getContext("2d");
+const maskCanvas = document.createElement("canvas");   // alpha = how foggy each spot is
+const maskCtx = maskCanvas.getContext("2d");
+
+const maskScale = 0.5;
+let cssW = 0, cssH = 0, dpr = 1;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  cssW = window.innerWidth; cssH = window.innerHeight;
+  for (const c of [view, sourceCanvas, fogCanvas]) { c.width = Math.round(cssW * dpr); c.height = Math.round(cssH * dpr); }
+  smallCanvas.width = Math.max(1, Math.round(cssW / 10)); smallCanvas.height = Math.max(1, Math.round(cssH / 10));
+  // keep existing mask drawing when resizing
+  const old = document.createElement("canvas");
+  old.width = maskCanvas.width; old.height = maskCanvas.height;
+  if (old.width) old.getContext("2d").drawImage(maskCanvas, 0, 0);
+  maskCanvas.width = Math.round(cssW * maskScale); maskCanvas.height = Math.round(cssH * maskScale);
+  maskCtx.fillStyle = "#000"; maskCtx.fillRect(0, 0, maskCanvas.width, maskCanvas.height);
+  if (old.width) { maskCtx.globalCompositeOperation = "source-over"; maskCtx.drawImage(old, 0, 0, maskCanvas.width, maskCanvas.height); }
+  makeScene();
+}
+
+// ---------- grain texture (tiny condensation specks) ----------
+const grain = document.createElement("canvas");
+grain.width = grain.height = 256;
+{
+  const g = grain.getContext("2d");
+  for (let i = 0; i < 2600; i++) {
+    const x = Math.random() * 256, y = Math.random() * 256, r = Math.random() < 0.92 ? Math.random() * 0.9 + 0.2 : Math.random() * 1.8 + 0.8;
+    g.fillStyle = `rgba(255,255,255,${Math.random() * 0.09 + 0.02})`;
+    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+  }
+}
+let grainPattern = null;
+
+// ---------- soft brush ----------
+const brush = document.createElement("canvas");
+brush.width = brush.height = 128;
+{
+  const b = brush.getContext("2d");
+  const grad = b.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grad.addColorStop(0, "rgba(0,0,0,1)"); grad.addColorStop(0.55, "rgba(0,0,0,0.95)"); grad.addColorStop(1, "rgba(0,0,0,0)");
+  b.fillStyle = grad; b.fillRect(0, 0, 128, 128);
+}
+
+function stamp(x, y, diameter, strength = 1) {
+  maskCtx.globalCompositeOperation = "destination-out";
+  maskCtx.globalAlpha = strength;
+  const d = diameter * maskScale;
+  maskCtx.drawImage(brush, x * maskScale - d / 2, y * maskScale - d / 2, d, d);
+  maskCtx.globalAlpha = 1;
+}
+
+let lastDripSpawn = 0;
+function strokeTo(stroke, x, y, diameter) {
+  if (!stroke.last) { stamp(x, y, diameter); stroke.last = { x, y }; return; }
+  const dx = x - stroke.last.x, dy = y - stroke.last.y;
+  const dist = Math.hypot(dx, dy);
+  const step = Math.max(1.5, diameter * 0.18);
+  const n = Math.ceil(dist / step);
+  for (let i = 1; i <= n; i++) {
+    const px = stroke.last.x + (dx * i) / n, py = stroke.last.y + (dy * i) / n;
+    stamp(px, py, diameter);
+    const now = performance.now();
+    if (Math.random() < 0.012 && now - lastDripSpawn > 350) { spawnDrip(px + (Math.random() - 0.5) * diameter * 0.5, py + diameter * 0.38); lastDripSpawn = now; }
+  }
+  stroke.last = { x, y };
+}
+
+// ---------- drips that run down the glass ----------
+const drips = [];
+function spawnDrip(x, y) {
+  if (drips.length > 40) return;
+  drips.push({ x, y, r: 2.6 + Math.random() * 2.2, v: 0, pause: Math.random() * 0.6, wobble: Math.random() * 10 });
+}
+function updateDrips(dt) {
+  for (let i = drips.length - 1; i >= 0; i--) {
+    const d = drips[i];
+    if (d.pause > 0) { d.pause -= dt; continue; }
+    const target = 26 + d.r * 14;
+    d.v += (target - d.v) * Math.min(1, dt * 2);
+    if (Math.random() < dt * 0.5) d.pause = Math.random() * 0.9; // drops hesitate, then run
+    const prevY = d.y;
+    d.y += d.v * dt;
+    d.x += Math.sin((d.y + d.wobble) * 0.05) * 0.12;
+    for (let yy = prevY; yy < d.y; yy += 2) stamp(d.x, yy, d.r * 2.2, 0.9);
+    d.r -= dt * 0.18;
+    if (d.r < 1 || d.y > cssH + 10) drips.splice(i, 1);
+  }
+}
+
+// ---------- the spa scene behind the glass ----------
+let bokeh = [], leaves = [];
+function makeScene() {
+  const rand = mulberry(7);
+  bokeh = Array.from({ length: 22 }, () => ({
+    x: rand(), y: rand() * 0.85, r: 18 + rand() * 70, warm: rand() < 0.7,
+    phase: rand() * 6.28, speed: 0.3 + rand() * 0.8, drift: (rand() - 0.5) * 0.004,
+  }));
+  leaves = Array.from({ length: 9 }, (_, i) => ({
+    x: 0.78 + rand() * 0.3, y: 0.62 + rand() * 0.45, len: 120 + rand() * 160, w: 0.32 + rand() * 0.12,
+    rot: -2.4 + i * 0.28 + rand() * 0.2,
+  }));
+}
+function mulberry(seed) { return () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+function drawScene(ctx, w, h, t) {
+  const s = w / cssW;
+  const bg = ctx.createLinearGradient(0, 0, 0, h);
+  bg.addColorStop(0, "#21403f"); bg.addColorStop(0.55, "#142a2b"); bg.addColorStop(1, "#0a1213");
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, w, h);
+
+  // faint stone tile wall
+  ctx.strokeStyle = "rgba(220,240,235,0.045)"; ctx.lineWidth = 1 * s;
+  const tile = 120 * s;
+  for (let y = 0; y < h * 0.72; y += tile * 0.5) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+  for (let row = 0, y = 0; y < h * 0.72; y += tile * 0.5, row++) {
+    for (let x = (row % 2) * tile * 0.5; x < w; x += tile) { ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, y + tile * 0.5); ctx.stroke(); }
+  }
+  // wooden ledge
+  ctx.fillStyle = "#2a1f18"; ctx.fillRect(0, h * 0.72, w, h * 0.04);
+  ctx.fillStyle = "#130e0b"; ctx.fillRect(0, h * 0.76, w, h * 0.24);
+
+  // candle glow
+  const flick = reduceMotion ? 1 : 0.9 + Math.sin(t * 7.1) * 0.05 + Math.sin(t * 12.7) * 0.04;
+  const cx = w * 0.2, cy = h * 0.68;
+  const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, h * 0.55 * flick);
+  glow.addColorStop(0, "rgba(242,190,120,0.42)"); glow.addColorStop(1, "rgba(242,190,120,0)");
+  ctx.fillStyle = glow; ctx.fillRect(0, 0, w, h);
+  const candles = [[0.15, 1.0], [0.2, 1.4], [0.255, 0.8]];
+  for (const [fx, hh] of candles) {
+    const x = w * fx, base = h * 0.72, ch = 60 * hh * s, cw = 34 * s;
+    ctx.fillStyle = "#e9dccb"; ctx.fillRect(x - cw / 2, base - ch, cw, ch);
+    ctx.fillStyle = "rgba(0,0,0,0.18)"; ctx.fillRect(x + cw * 0.15, base - ch, cw * 0.35, ch);
+    const fh = 14 * s * flick;
+    const flame = ctx.createRadialGradient(x, base - ch - fh * 0.6, 0, x, base - ch - fh * 0.6, fh * 1.6);
+    flame.addColorStop(0, "rgba(255,240,200,1)"); flame.addColorStop(0.35, "rgba(255,190,100,0.8)"); flame.addColorStop(1, "rgba(255,170,80,0)");
+    ctx.fillStyle = flame; ctx.beginPath(); ctx.ellipse(x, base - ch - fh * 0.6, fh * 0.55, fh * 1.3, 0, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // stones
+  ctx.fillStyle = "#3b3a36";
+  for (const [fx, rx, ry] of [[0.42, 46, 18], [0.46, 32, 14], [0.44, 22, 10]]) {
+    ctx.beginPath(); ctx.ellipse(w * fx, h * 0.72 - ry * s * (rx === 46 ? 1 : rx === 32 ? 2.6 : 4.4), rx * s, ry * s, 0, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // bokeh lights
+  ctx.globalCompositeOperation = "lighter";
+  for (const b of bokeh) {
+    if (!reduceMotion) b.x = (b.x + b.drift * 0.016 + 1.2) % 1.2 - 0.1;
+    const a = 0.08 + 0.07 * (reduceMotion ? 1 : Math.sin(t * b.speed + b.phase) * 0.5 + 0.5);
+    const g = ctx.createRadialGradient(b.x * w, b.y * h, 0, b.x * w, b.y * h, b.r * s);
+    const col = b.warm ? "255,200,140" : "170,230,220";
+    g.addColorStop(0, `rgba(${col},${a})`); g.addColorStop(0.8, `rgba(${col},${a * 0.8})`); g.addColorStop(1, `rgba(${col},0)`);
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(b.x * w, b.y * h, b.r * s, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalCompositeOperation = "source-over";
+
+  // plant silhouette
+  ctx.fillStyle = "#07100f";
+  const sway = reduceMotion ? 0 : Math.sin(t * 0.4) * 0.02;
+  for (const l of leaves) {
+    ctx.save(); ctx.translate(l.x * w, l.y * h); ctx.rotate(l.rot + sway);
+    ctx.beginPath(); ctx.ellipse(l.len * s * 0.5, 0, l.len * s * 0.5, l.len * s * l.w * 0.5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawMirror(ctx, w, h) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  ctx.fillStyle = "#0c1516"; ctx.fillRect(0, 0, w, h);
+  if (!vw) return;
+  const scale = Math.max(w / vw, h / vh), dw = vw * scale, dh = vh * scale;
+  ctx.save(); ctx.translate(w, 0); ctx.scale(-1, 1);
+  ctx.drawImage(video, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  ctx.restore();
+  ctx.fillStyle = "rgba(20,40,40,0.18)"; ctx.fillRect(0, 0, w, h);
+}
+
+// ---------- fog state ----------
+let refogRate = 0.022;        // per second, how fast the glass steams back up
+let refogBoostUntil = 0;
+function refog(dt, now) {
+  const rate = now < refogBoostUntil ? 1.4 : refogRate;
+  const k = 1 - Math.pow(1 - Math.min(rate, 0.99), dt);
+  maskCtx.globalCompositeOperation = "source-over";
+  maskCtx.fillStyle = `rgba(0,0,0,${k})`;
+  maskCtx.fillRect(0, 0, maskCanvas.width, maskCanvas.height);
+}
+
+// ---------- input: hand ----------
+let mirrorMode = false;
+let handLandmarker = null;
+let lastVideoTime = -1;
+const hand = { x: 0, y: 0, seenAt: 0, mode: "none", stroke: { last: null }, smooth: null };
+const pointer = { x: -100, y: -100, down: false, inside: false, stroke: { last: null } };
+const fingerSize = 34, palmSize = 120;
+
+function videoToScreen(nx, ny) {
+  const mx = 1 - nx;
+  if (mirrorMode && video.videoWidth) {
+    const scale = Math.max(cssW / video.videoWidth, cssH / video.videoHeight);
+    const dw = video.videoWidth * scale, dh = video.videoHeight * scale;
+    return { x: (cssW - dw) / 2 + mx * dw, y: (cssH - dh) / 2 + ny * dh };
+  }
+  // use the middle of the camera view so you can reach every edge of the glass
+  const m = 0.12;
+  return { x: clamp((mx - m) / (1 - 2 * m), 0, 1) * cssW, y: clamp((ny - m) / (1 - 2 * m), 0, 1) * cssH };
+}
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+function isExtended(lm, tip, pip) {
+  const w = lm[0];
+  return Math.hypot(lm[tip].x - w.x, lm[tip].y - w.y) > Math.hypot(lm[pip].x - w.x, lm[pip].y - w.y) * 1.12;
+}
+
+function handleHand(result) {
+  const lm = result.landmarks && result.landmarks[0];
+  if (!lm) { hand.mode = "none"; hand.stroke.last = null; hand.smooth = null; return; }
+  const index = isExtended(lm, 8, 6), middle = isExtended(lm, 12, 10), ring = isExtended(lm, 16, 14), pinky = isExtended(lm, 20, 18);
+  const others = [middle, ring, pinky].filter(Boolean).length;
+  let mode = "rest", point = lm[8];
+  if (index && middle && ring && pinky) { mode = "wipe"; point = lm[9]; }
+  else if (index && others <= 1) { mode = "draw"; point = lm[8]; }
+  const raw = videoToScreen(point.x, point.y);
+  if (!hand.smooth || mode !== hand.mode) hand.smooth = raw;
+  else { hand.smooth = { x: hand.smooth.x + (raw.x - hand.smooth.x) * 0.55, y: hand.smooth.y + (raw.y - hand.smooth.y) * 0.55 }; }
+  if (mode !== hand.mode) hand.stroke.last = null;
+  hand.mode = mode; hand.x = hand.smooth.x; hand.y = hand.smooth.y; hand.seenAt = performance.now();
+  if (mode === "draw") strokeTo(hand.stroke, hand.x, hand.y, fingerSize);
+  else if (mode === "wipe") strokeTo(hand.stroke, hand.x, hand.y, palmSize);
+}
+
+function updateChip() {
+  if (!handLandmarker) return;
+  const fresh = performance.now() - hand.seenAt < 400;
+  const label = !fresh || hand.mode === "none" ? "Show your hand" : hand.mode === "draw" ? "Drawing" : hand.mode === "wipe" ? "Wiping" : "Resting";
+  if (chipText.textContent !== label) chipText.textContent = label;
+  chip.classList.toggle("live", fresh && (hand.mode === "draw" || hand.mode === "wipe"));
+}
+
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" }, audio: false });
+    video.srcObject = stream; await video.play();
+  } catch (e) {
+    toast("Camera not available. You can still draw with your mouse or finger on the screen.");
+    return;
+  }
+  chipText.textContent = "Loading hand tracking";
+  try {
+    const base = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+    const { FilesetResolver, HandLandmarker } = await import(base + "/vision_bundle.mjs");
+    const fileset = await FilesetResolver.forVisionTasks(base + "/wasm");
+    const modelAssetPath = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+    const opts = (delegate) => ({ baseOptions: { modelAssetPath, delegate }, runningMode: "VIDEO", numHands: 1, minHandDetectionConfidence: 0.6, minTrackingConfidence: 0.5 });
+    try { handLandmarker = await HandLandmarker.createFromOptions(fileset, opts("GPU")); }
+    catch { handLandmarker = await HandLandmarker.createFromOptions(fileset, opts("CPU")); }
+    document.getElementById("glassBtn").disabled = false;
+    toast("Raise one finger to draw. Open your hand to wipe.");
+  } catch (e) {
+    console.error(e);
+    chipText.textContent = "Mouse and touch";
+    toast("Hand tracking couldn't load. Check your internet connection, or draw with the mouse.");
+  }
+}
+
+// ---------- input: mouse and touch ----------
+view.addEventListener("pointerdown", (e) => { view.setPointerCapture(e.pointerId); pointer.down = true; pointer.stroke.last = null; movePointer(e); });
+view.addEventListener("pointermove", movePointer);
+view.addEventListener("pointerup", () => { pointer.down = false; pointer.stroke.last = null; });
+view.addEventListener("pointercancel", () => { pointer.down = false; pointer.stroke.last = null; });
+view.addEventListener("pointerleave", () => { pointer.inside = false; });
+function movePointer(e) {
+  pointer.x = e.clientX; pointer.y = e.clientY; pointer.inside = true;
+  if (pointer.down) strokeTo(pointer.stroke, pointer.x, pointer.y, e.shiftKey ? palmSize : fingerSize);
+}
+
+// ---------- render loop ----------
+let lastTime = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastTime) / 1000); lastTime = now;
+  const t = now / 1000;
+
+  if (handLandmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    try { handleHand(handLandmarker.detectForVideo(video, now)); } catch (e) { /* skip frame */ }
+  }
+  updateChip();
+  updateDrips(dt);
+  refog(dt, now);
+
+  const W = view.width, H = view.height;
+  if (mirrorMode) drawMirror(sourceCtx, W, H); else drawScene(sourceCtx, W, H, t);
+
+  // blurred copy
+  smallCtx.filter = "blur(2px)";
+  smallCtx.drawImage(sourceCanvas, 0, 0, smallCanvas.width, smallCanvas.height);
+  smallCtx.filter = "none";
+
+  // fog layer = blurred scene + milky tint + condensation, cut by the mask
+  fogCtx.globalCompositeOperation = "source-over";
+  fogCtx.imageSmoothingQuality = "high";
+  fogCtx.drawImage(smallCanvas, 0, 0, W, H);
+  fogCtx.fillStyle = "rgba(205,222,220,0.30)"; fogCtx.fillRect(0, 0, W, H);
+  if (!grainPattern) grainPattern = fogCtx.createPattern(grain, "repeat");
+  fogCtx.fillStyle = grainPattern; fogCtx.fillRect(0, 0, W, H);
+  fogCtx.globalCompositeOperation = "destination-in";
+  fogCtx.drawImage(maskCanvas, 0, 0, W, H);
+
+  viewCtx.drawImage(sourceCanvas, 0, 0);
+  viewCtx.drawImage(fogCanvas, 0, 0);
+
+  // water beads at the head of each drip
+  viewCtx.save(); viewCtx.scale(dpr, dpr);
+  for (const d of drips) {
+    viewCtx.fillStyle = "rgba(220,240,238,0.22)";
+    viewCtx.beginPath(); viewCtx.arc(d.x, d.y, d.r, 0, Math.PI * 2); viewCtx.fill();
+    viewCtx.fillStyle = "rgba(255,255,255,0.55)";
+    viewCtx.beginPath(); viewCtx.arc(d.x - d.r * 0.35, d.y - d.r * 0.35, d.r * 0.3, 0, Math.PI * 2); viewCtx.fill();
+  }
+  // cursor ring
+  const handFresh = now - hand.seenAt < 300 && hand.mode !== "none";
+  if (handFresh) drawCursor(hand.x, hand.y, hand.mode === "wipe" ? palmSize : fingerSize, hand.mode === "draw" || hand.mode === "wipe");
+  else if (pointer.inside) drawCursor(pointer.x, pointer.y, fingerSize, pointer.down);
+  viewCtx.restore();
+
+  requestAnimationFrame(frame);
+}
+function drawCursor(x, y, size, active) {
+  viewCtx.lineWidth = 1.2;
+  viewCtx.strokeStyle = active ? "rgba(255,232,200,0.75)" : "rgba(255,255,255,0.4)";
+  viewCtx.beginPath(); viewCtx.arc(x, y, size / 2, 0, Math.PI * 2); viewCtx.stroke();
+  if (!active) { viewCtx.beginPath(); viewCtx.arc(x, y, 2, 0, Math.PI * 2); viewCtx.fillStyle = "rgba(255,255,255,0.6)"; viewCtx.fill(); }
+}
+
+// ---------- audio ----------
+const sound = { ctx: null, master: null, ambientGain: null, mineGain: null, el: null, on: true, mode: "ambient", tracks: [], trackIndex: 0 };
+
+function ensureAudio() {
+  if (sound.ctx) { sound.ctx.resume(); return; }
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  sound.ctx = ctx;
+  sound.master = ctx.createGain(); sound.master.gain.value = Number(document.getElementById("volume").value);
+  sound.master.connect(ctx.destination);
+  sound.ambientGain = ctx.createGain(); sound.ambientGain.gain.value = 0; sound.ambientGain.connect(sound.master);
+  sound.mineGain = ctx.createGain(); sound.mineGain.gain.value = 0; sound.mineGain.connect(sound.master);
+  buildAmbience(ctx, sound.ambientGain);
+  sound.el = new Audio();
+  sound.el.preload = "auto";
+  ctx.createMediaElementSource(sound.el).connect(sound.mineGain);
+  sound.el.addEventListener("ended", () => playTrack(sound.trackIndex + 1));
+  setMode(sound.mode);
+}
+
+function buildAmbience(ctx, out) {
+  // soft steam: brown noise through a low-pass filter
+  const seconds = 8, len = ctx.sampleRate * seconds;
+  const buf = ctx.createBuffer(2, len, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = buf.getChannelData(ch); let last = 0;
+    for (let i = 0; i < len; i++) { last = (last + 0.02 * (Math.random() * 2 - 1)) / 1.02; data[i] = last * 3.2; }
+    // fade the loop seam
+    for (let i = 0; i < 2000; i++) { const f = i / 2000; data[i] *= f; data[len - 1 - i] *= f; }
+  }
+  const noise = ctx.createBufferSource(); noise.buffer = buf; noise.loop = true;
+  const lp = ctx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 650; lp.Q.value = 0.3;
+  const noiseGain = ctx.createGain(); noiseGain.gain.value = 0.55;
+  noise.connect(lp).connect(noiseGain).connect(out); noise.start();
+
+  // a slow, warm pad (A major, open voicing) that breathes in and out
+  const padFilter = ctx.createBiquadFilter(); padFilter.type = "lowpass"; padFilter.frequency.value = 900;
+  padFilter.connect(out);
+  [110, 164.81, 220, 277.18, 329.63].forEach((freq, i) => {
+    const osc = ctx.createOscillator(); osc.type = i % 2 ? "sine" : "triangle"; osc.frequency.value = freq;
+    osc.detune.value = (Math.random() - 0.5) * 8;
+    const g = ctx.createGain(); g.gain.value = 0.022;
+    const lfo = ctx.createOscillator(); lfo.frequency.value = 0.04 + i * 0.013;
+    const lfoDepth = ctx.createGain(); lfoDepth.gain.value = 0.018;
+    lfo.connect(lfoDepth).connect(g.gain);
+    osc.connect(g).connect(padFilter); osc.start(); lfo.start();
+  });
+}
+
+function fade(param, value, secs = 1.5) {
+  const now = sound.ctx.currentTime;
+  param.cancelScheduledValues(now); param.setValueAtTime(param.value, now); param.linearRampToValueAtTime(value, now + secs);
+}
+
+function setMode(mode) {
+  sound.mode = mode;
+  document.getElementById("ambientBtn").setAttribute("aria-pressed", String(mode === "ambient"));
+  document.getElementById("mineBtn").setAttribute("aria-pressed", String(mode === "mine"));
+  if (!sound.ctx) return;
+  fade(sound.ambientGain.gain, mode === "ambient" ? 1 : 0);
+  fade(sound.mineGain.gain, mode === "mine" ? 1 : 0);
+  if (mode === "mine" && sound.tracks.length) { if (!sound.el.src) playTrack(0); else sound.el.play().catch(() => {}); }
+  else if (sound.el) setTimeout(() => { if (sound.mode !== "mine") sound.el.pause(); }, 1600);
+  updateTrackName();
+}
+
+function playTrack(i) {
+  if (!sound.tracks.length) return;
+  sound.trackIndex = (i + sound.tracks.length) % sound.tracks.length;
+  const track = sound.tracks[sound.trackIndex];
+  sound.el.src = track.url;
+  sound.el.loop = sound.tracks.length === 1;
+  sound.el.play().catch(() => {});
+  updateTrackName();
+}
+
+function updateTrackName() {
+  const el = document.getElementById("trackName");
+  el.textContent = sound.mode === "mine" && sound.tracks.length ? sound.tracks[sound.trackIndex].name : "";
+}
+
+function addAudioFiles(fileList) {
+  const files = [...fileList].filter((f) => f.type.startsWith("audio/") || /\.(mp3|wav|ogg|m4a|aac|flac|webm)$/i.test(f.name));
+  if (!files.length) { toast("That file isn't audio. Try an MP3, WAV, M4A or OGG."); return; }
+  for (const f of files) sound.tracks.push({ name: f.name.replace(/\.[^.]+$/, ""), url: URL.createObjectURL(f) });
+  document.getElementById("mineBtn").disabled = false;
+  ensureAudio();
+  sound.el.removeAttribute("src");
+  setMode("mine");
+  playTrack(sound.tracks.length - files.length);
+  toast(files.length === 1 ? `Playing ${files[0].name}` : `Added ${files.length} tracks`);
+}
+
+// ---------- controls ----------
+const soundBtn = document.getElementById("soundBtn");
+soundBtn.addEventListener("click", () => {
+  ensureAudio();
+  sound.on = !sound.on;
+  fade(sound.master.gain, sound.on ? Number(document.getElementById("volume").value) : 0, 0.6);
+  soundBtn.textContent = sound.on ? "Sound on" : "Sound off";
+  soundBtn.setAttribute("aria-pressed", String(sound.on));
+});
+document.getElementById("volume").addEventListener("input", (e) => { if (sound.ctx && sound.on) fade(sound.master.gain, Number(e.target.value), 0.1); });
+document.getElementById("ambientBtn").addEventListener("click", () => { ensureAudio(); setMode("ambient"); });
+document.getElementById("mineBtn").addEventListener("click", () => { ensureAudio(); setMode("mine"); });
+document.getElementById("audioInput").addEventListener("change", (e) => { addAudioFiles(e.target.files); e.target.value = ""; });
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => { e.preventDefault(); if (e.dataTransfer.files.length) addAudioFiles(e.dataTransfer.files); });
+
+const glassBtn = document.getElementById("glassBtn");
+glassBtn.disabled = true;
+glassBtn.addEventListener("click", () => {
+  mirrorMode = !mirrorMode;
+  glassBtn.setAttribute("aria-pressed", String(mirrorMode));
+  hand.smooth = null;
+});
+document.getElementById("refogBtn").addEventListener("click", () => { refogBoostUntil = performance.now() + 2500; drips.length = 0; });
+
+function begin(withCamera) {
+  document.getElementById("intro").classList.add("gone");
+  ensureAudio();
+  wake();
+  if (withCamera) startCamera();
+}
+document.getElementById("startCamBtn").addEventListener("click", () => begin(true));
+document.getElementById("startMouseBtn").addEventListener("click", () => begin(false));
+
+// hide the controls when idle
+let idleTimer = 0;
+function wake() {
+  document.body.classList.remove("idle");
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => { if (!document.getElementById("bar").matches(":hover, :focus-within")) document.body.classList.add("idle"); else wake(); }, 3500);
+}
+window.addEventListener("pointermove", wake);
+window.addEventListener("keydown", wake);
+
+let toastTimer = 0;
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg; el.classList.add("show");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 4200);
+}
+
+window.addEventListener("resize", resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
